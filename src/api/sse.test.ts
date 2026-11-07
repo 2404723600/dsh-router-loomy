@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   aggregateSseToCompletion,
+  classifyCompletion,
   extractFrameError,
   guardUpstreamStream,
   hasAssistantContent,
@@ -105,6 +106,44 @@ test('hasAssistantContent 不把「只有推理」当有效回答', () => {
     hasAssistantContent({ choices: [{ message: { reasoning_content: '想', tool_calls: [{ id: 'c1' }] } }] }),
     true,
   )
+})
+
+test('classifyCompletion 把「撞上限的空正文」与「静默截断」分开', () => {
+  // 真实失败样本（2026-11-07 实测 6/10）：max_tokens=64 全被 reasoning 吃掉，
+  // content="" 且 finish_reason="length"。核心会把 length 映射成 max-tokens
+  // 正常收尾，插件必须放行；报 unknown 只会让账号进冷却。
+  const capped = {
+    choices: [
+      { index: 0, message: { role: 'assistant', content: '', reasoning_content: '想了一堆' }, finish_reason: 'length' },
+    ],
+    usage: { prompt_tokens: 25, completion_tokens: 64, total_tokens: 89 },
+  }
+  assert.equal(classifyCompletion(capped, 64), 'capped')
+  assert.equal(classifyCompletion(capped), 'capped', '有 finish_reason=length 就够，不依赖 maxTokens')
+
+  assert.equal(classifyCompletion({ choices: [{ message: { content: '收到' } }] }), 'ok')
+  assert.equal(
+    classifyCompletion({ choices: [{ message: { reasoning_content: '想', tool_calls: [{ id: 'c1' }] } }] }),
+    'ok',
+  )
+
+  // 正文空、只有推理、没有合法收尾 ⇒ 静默截断，交给核心重试
+  assert.equal(
+    classifyCompletion({ choices: [{ message: { content: '', reasoning_content: '想' }, finish_reason: null }] }),
+    'truncated',
+  )
+  // 上游偶尔不给 finish_reason，但 usage 触顶 ⇒ 同样算 capped
+  assert.equal(
+    classifyCompletion(
+      { choices: [{ message: { content: '', reasoning_content: '想' } }], usage: { completion_tokens: 64 } },
+      64,
+    ),
+    'capped',
+  )
+
+  assert.equal(classifyCompletion({}), 'empty')
+  assert.equal(classifyCompletion({ choices: [] }), 'empty')
+  assert.equal(classifyCompletion({ choices: [{}] }), 'empty')
 })
 
 // ---------------------------------------------------------------------------

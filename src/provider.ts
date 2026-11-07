@@ -40,10 +40,11 @@ import {
 } from './api/http.ts'
 import {
   aggregateSseToCompletion,
+  classifyCompletion,
   extractFrameError,
   guardUpstreamStream,
-  hasAssistantContent,
   stateFromFrameError,
+  type CompletionVerdict,
   type GuardAction,
   type StreamStats,
   type StreamVerdict,
@@ -103,7 +104,10 @@ export const DEFAULT_CONFIG: Omit<LoomyConfig, 'publicDir'> = {
   modelsTtlMs: DEFAULT_MODELS_TTL_MS,
   sessionTtlMs: DEFAULT_SESSION_TTL_MS,
   defaultMaxTokens: 32_000,
-  defaultModel: 'deepseek-v4-flash-0731',
+  // 2026-11-07 核实：上游 /models 已下架 deepseek-v4-flash-0731，现役目录以
+  // spark-x2.6 打头。auto 兜底必须指向现役 id，否则会一直请求已下架模型
+  // （上游目前静默兜底到 spark-x2.6，但这是运气，不是契约）。
+  defaultModel: 'spark-x2.6',
   sessionAffinity: true,
 }
 
@@ -449,11 +453,8 @@ export class LoomySupplier {
 
     if (isEventStream(response)) {
       const aggregated = aggregateSseToCompletion(text)
-      if (!hasAssistantContent(aggregated)) {
-        const message = 'upstream returned empty response (aggregated SSE)'
-        this.setHealth(resolved.uid, 'unknown', message)
-        return { ok: false, state: 'unknown', message }
-      }
+      const rejection = this.rejectEmptyCompletion(aggregated, maxTokens, resolved.uid, ' (aggregated SSE)')
+      if (rejection !== undefined) return { ok: false, ...rejection }
       return { ok: true, status: 200, body: JSON.stringify(aggregated) }
     }
 
@@ -472,13 +473,40 @@ export class LoomySupplier {
       this.setHealth(resolved.uid, state, message)
       return { ok: false, state, message }
     }
-    if (!hasAssistantContent(parsed)) {
-      const message = 'upstream returned empty response'
-      this.setHealth(resolved.uid, 'unknown', message)
-      return { ok: false, state: 'unknown', message }
-    }
+    const rejection = this.rejectEmptyCompletion(parsed, maxTokens, resolved.uid)
+    if (rejection !== undefined) return { ok: false, ...rejection }
     this.noteUsage(parsed, modelId)
     return { ok: true, status: 200, body: text }
+  }
+
+  /**
+   * 非流式「无正文」响应的统一处置：放行合法的长度截断，重试静默截断。
+   *
+   * 返回 undefined = 可放行（ok / capped）；否则返回交给核心的失败语义。
+   * `truncated` 用 `transport` 而不是 `unknown`：transport 在核心的可重试 /
+   * 瞬态白名单里（isTransient），能触发重试；unknown 只会短冷却账号而不重试，
+   * 界面就会停在「冷却中 + upstream returned empty response」。
+   */
+  private rejectEmptyCompletion(
+    body: Record<string, unknown>,
+    maxTokens: number | undefined,
+    uid: string,
+    suffix: string = '',
+  ): { state: AccountState; message: string } | undefined {
+    const verdict: CompletionVerdict = classifyCompletion(body, maxTokens)
+    if (verdict === 'ok') return undefined
+    if (verdict === 'capped') {
+      this.log(`loomy: 非流式撞上 max_tokens 上限，正文为空但按 length 正常收尾${suffix}`)
+      return undefined
+    }
+    if (verdict === 'truncated') {
+      const message = `upstream returned reasoning-only response (truncated)${suffix}`
+      this.setHealth(uid, 'transport', message)
+      return { state: 'transport', message }
+    }
+    const message = `upstream returned empty response${suffix}`
+    this.setHealth(uid, 'unknown', message)
+    return { state: 'unknown', message }
   }
 
   /**

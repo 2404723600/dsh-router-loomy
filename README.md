@@ -183,6 +183,27 @@ $env:LOOMY_CLIENT_EXE = "D:\loomy\Loomy.exe"
 (账号, 模型) **连续截断 2 次后就不再逼重试**，改为补 `length` 标记放行 —— 至少界面
 能看出「被长度截断」，而不是无限烧积分。任一正常收尾都会清零该计数。
 
+### 非流式路径：合法的「撞上限」不能当成空响应
+
+0.2.0 把「只有 `reasoning_content` 不算有效回答」这条判定同时用在了非流式路径，
+暴露出一个副作用（2026-11-07 实测，10 次调用 6 次复现）：上游会把 `max_tokens`
+全部花在推理上，返回 `content:""` + `finish_reason:"length"`。这是**合法的长度
+截断**，核心的 `mapFinishReason` 会映射成 `{kind:'max-tokens'}` 正常收尾；但插件
+判成「空响应」并上报 `unknown`，而核心的 `unknown` 只冷却账号、不重试 ——
+界面反而变成「冷却中 + upstream returned empty response」。
+
+0.2.1 起用 `classifyCompletion` 把非流式响应分成四类：
+
+| 分类 | 条件 | 处置 |
+| --- | --- | --- |
+| `ok` | 有正文或工具调用 | 放行 |
+| `capped` | 正文为空，但 `finish_reason:"length"` 或 `completion_tokens >= max_tokens` | **放行**，让核心按 max-tokens 收尾 |
+| `truncated` | 正文为空、只有推理、无合法收尾 | 报 `transport` → 核心自动重试 |
+| `empty` | 连 `choices` / `message` 都没有 | 报 `unknown`，保持原有空响应语义 |
+
+关键区别：`unknown` 不在核心 `isTransient` 白名单里（只冷却不重试），
+`transport` 在 —— 所以「静默截断」必须用 `transport` 表达。
+
 ## 发布（维护者）
 
 `prepack` 会自动触发构建，直接发布即可。注意两点：

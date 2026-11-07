@@ -111,6 +111,11 @@ export const USER_AGENT = 'dsh-router-loomy/0.1.0'
  * 会在 listModels 阶段过滤掉。
  */
 export const BUILTIN_MODELS: LoomyModelInfo[] = [
+  // 2026-11-07 实测 /models 现役目录（拉取失败时的兜底）。旧清单里的
+  // deepseek-v4-flash-0731 等已下架，仍保留在下方仅作历史兼容参考。
+  { id: 'spark-x2.6', name: 'Spark X2.6', type: 'chat', context_length: 1049, max_output_tokens: 384000, function_calling: true },
+  { id: 'DeepSeek-V4.1-Flash', name: 'DeepSeek V4.1 Flash', type: 'chat', context_length: 1049, max_output_tokens: 384000, function_calling: true },
+  { id: 'auto', name: '自动选择（上游）', type: 'chat', context_length: 1049, function_calling: true },
   { id: 'deepseek-v4-flash-0731', name: 'DeepSeek V4 Flash 0731（x3.0）', type: 'chat', context_length: 1049, max_output_tokens: 384000, function_calling: true },
   { id: 'MiniMax-M3', name: 'MiniMax M3 （x4.0）', type: 'chat', context_length: 1049, max_output_tokens: 512000, vision: true, function_calling: true },
   { id: 'Kimi-k2.6', name: 'Kimi k2.6 （x6.5）', type: 'chat', context_length: 262, max_output_tokens: 65536, vision: true, function_calling: true },

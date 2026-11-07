@@ -36,7 +36,10 @@ const env = {
   },
 }
 
-const MODEL = process.env.SMOKE_MODEL ?? 'deepseek-v4-flash-0731'
+// 2026-11-07：上游已下架 deepseek-v4-flash-0731，改用现役 spark-x2.6。
+// max_tokens 别给太小：推理会先吃掉额度，64 时上游常只吐 reasoning、正文为空
+// 并给 finish_reason=length（合法截断，不应被判成失败）。
+const MODEL = process.env.SMOKE_MODEL ?? 'spark-x2.6'
 let failed = 0
 const step = (name) => console.log(`\n=== ${name} ===`)
 const check = (ok, detail) => {
@@ -61,7 +64,7 @@ check(models.some((m) => m.id === MODEL), `清单内含 ${MODEL}`)
 step('3) chatOnce() 非流式')
 const baseBody = {
   messages: [{ role: 'user', content: '只回复两个字：收到' }],
-  max_tokens: 64,
+  max_tokens: 512,
 }
 const plain = await supplier.chatOnce('local-session', 'auto', {
   rawBody: JSON.stringify(baseBody),

@@ -400,3 +400,47 @@ export function hasAssistantContent(body: Record<string, unknown>): boolean {
   if (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) return true
   return false
 }
+
+/**
+ * 非流式 completion 的收尾分类 —— 与流式 `verdictOf` 对应，但输入是完整 JSON。
+ *
+ * 关键区别：非流式响应里上游会**明确给出 finish_reason**。撞上 max_tokens 时
+ * 上游会把额度全花在 reasoning 上、正文为空、并给 `finish_reason:"length"`，
+ * 这是**合法的长度截断**：核心的 mapFinishReason 会映射成
+ * `{kind:'max-tokens'}` 正常收尾，界面显示「达到长度上限」。
+ * 若把这类响应当成「空响应」报 `unknown`，核心只会短冷却账号（unknown 不在
+ * 可重试白名单里），界面变成「冷却中 + upstream returned empty response」，
+ * 比截断本身更糟 —— 这正是 0.2.0 把「只有推理不算内容」套到非流式路径后
+ * 暴露出来的副作用。
+ *
+ *  - `ok`        有正文或工具调用 → 放行
+ *  - `capped`    正文为空但明确标了 length（或 completion_tokens 触顶）→ 放行
+ *  - `truncated` 正文为空、只有推理、且没有合法收尾 → 静默截断，交给核心重试
+ *  - `empty`     连 choices/message 都没有 → 真空响应
+ */
+export type CompletionVerdict = 'ok' | 'capped' | 'truncated' | 'empty'
+
+export function classifyCompletion(
+  body: Record<string, unknown>,
+  maxTokens?: number,
+): CompletionVerdict {
+  if (hasAssistantContent(body)) return 'ok'
+  const choices = body.choices
+  if (!Array.isArray(choices) || choices.length === 0) return 'empty'
+  const choice = choices[0] as Record<string, unknown>
+  const message = choice.message
+  if (message === undefined || message === null || typeof message !== 'object') return 'empty'
+
+  if (choice.finish_reason === 'length') return 'capped'
+  const usage = body.usage as Record<string, unknown> | undefined
+  const completion = usage?.completion_tokens
+  if (
+    maxTokens !== undefined &&
+    maxTokens > 0 &&
+    typeof completion === 'number' &&
+    completion >= maxTokens
+  ) {
+    return 'capped'
+  }
+  return 'truncated'
+}
