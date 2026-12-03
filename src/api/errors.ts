@@ -7,6 +7,7 @@
  * 网络层异常（fetch 失败 / 超时中断）→ transport。
  */
 import type { AccountState } from '../contract.ts'
+import { BUSY_RESET_HINT_MS } from './constants.ts'
 
 /** 带状态的 HTTP 错误。 */
 export class UpstreamHttpError extends Error {
@@ -72,16 +73,35 @@ export function describeUpstreamBody(text: string, limit = 400): string {
 }
 
 /** 把任意异常整理成「状态 + 文案」。 */
-export function toStateAndMessage(err: unknown): { state: AccountState; message: string } {
+export function toStateAndMessage(err: unknown): { state: AccountState; message: string; resetAt?: number } {
   if (err instanceof UpstreamHttpError) {
     const detail = describeUpstreamBody(err.bodyText)
-    return {
-      state: stateFromStatus(err.status),
-      message: detail ? `HTTP ${err.status}: ${detail}` : `HTTP ${err.status}`,
-    }
+    const message = detail ? `HTTP ${err.status}: ${detail}` : `HTTP ${err.status}`
+    // 429「繁忙」是拥塞不是配额：给核心一个短重置时刻，避免它按指数退避
+    // 把单账号供应商整段关死（见 constants.ts BUSY_RESET_HINT_MS）。
+    const resetAt = isBusyRateLimit(err) ? Date.now() + BUSY_RESET_HINT_MS : undefined
+    return { state: stateFromStatus(err.status), message, ...(resetAt === undefined ? {} : { resetAt }) }
   }
   if (isTransportError(err)) {
     return { state: 'transport', message: err instanceof Error ? err.message : String(err) }
   }
   return { state: 'unknown', message: err instanceof Error ? err.message : String(err) }
 }
+
+/**
+ * 429「服务繁忙」判定 —— 上游用 429 表达的是**此刻并发挤满**，不是配额用尽。
+ *
+ * 实测报文（2026-12-03）：
+ *   `{"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error",
+ *     "code":429,"metadata":{"provider_name":"iflytek-spark-loomy-2"}}}`
+ *
+ * 这种 429 带 `Retry-After` 时上游也没给，等几秒就恢复；与「频率配额用尽」
+ * 的区别是后者通常会在报文里写明重置时间（如 6004「将在 … 重置」）。
+ */
+export function isBusyRateLimit(err: unknown): boolean {
+  if (!(err instanceof UpstreamHttpError) || err.status !== 429) return false
+  const text = String(err.bodyText ?? '')
+  if (text.trim() === '') return true
+  return /繁忙|请稍候|busy|try again|rate_limit_error/i.test(text)
+}
+

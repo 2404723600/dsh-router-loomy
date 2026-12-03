@@ -6,7 +6,8 @@
  *     长回答的流式体不会被整体超时切断（客户端靠 chunkTimeout 兜底，此处不实现）。
  *   - 调用方传入的 signal 会与内部超时联动（dsh-router 取消时一并中止上游请求）。
  */
-import { UpstreamHttpError } from './errors.ts'
+import { BUSY_RETRY_DELAYS_MS } from './constants.ts'
+import { describeUpstreamBody, isBusyRateLimit, UpstreamHttpError } from './errors.ts'
 
 export interface RequestOptions {
   url: string
@@ -102,6 +103,40 @@ export async function sendRequest(options: RequestOptions): Promise<Response> {
 /** 暴露 assertOk：非 2xx 抛 UpstreamHttpError（含响应体原文，供错误分类）。 */
 export async function assertResponseOk(response: Response): Promise<void> {
   await assertOk(response)
+}
+
+/**
+ * 发请求；429「服务繁忙」时**就地**退避重试，不把拥塞抛给核心。
+ *
+ * 为什么不交给核心重试：核心对 `rate_limit` 走指数退避（2s→4s→…→5min），
+ * 单账号供应商没有别的号可换，退避出来的几分钟全是 503。这里的 429 是
+ * 「并发挤满」的瞬时拥塞（实测 6 并发时第 6 个就 429，在跑的请求 4~9s 结束），
+ * 等几秒重发通常就过了。
+ *
+ * 只重试「繁忙」形态：带重置时刻的频率配额（如 6004「将在 … 重置」）直接抛出，
+ * 让核心按上游给的时间冷到点，不在这里白等。
+ *
+ * @param delays 每次重试前的等待（长度 = 重试次数）。测试注入短值用。
+ * @param onRetry 每次重试前的回调（写日志用）。
+ */
+export async function sendRequestWithBusyRetry(
+  options: RequestOptions,
+  onRetry?: (attempt: number, delayMs: number, detail: string) => void,
+  delays: readonly number[] = BUSY_RETRY_DELAYS_MS,
+): Promise<Response> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const response = await request(options)
+      await assertOk(response)
+      return response
+    } catch (err) {
+      const delay = isBusyRateLimit(err) ? delays[attempt] : undefined
+      if (delay === undefined) throw err
+      const detail = err instanceof UpstreamHttpError ? describeUpstreamBody(err.bodyText) : ''
+      onRetry?.(attempt + 1, delay, detail)
+      await new Promise((resolve) => setTimeout(resolve, delay))
+    }
+  }
 }
 
 export interface StreamResult {

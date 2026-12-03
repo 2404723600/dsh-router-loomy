@@ -30,13 +30,17 @@ import {
   SUPPLIER_NAME,
   USER_AGENT,
 } from './api/constants.ts'
-import { describeUpstreamBody, stateFromStatus, toStateAndMessage, UpstreamHttpError } from './api/errors.ts'
+import {
+  describeUpstreamBody,
+  stateFromStatus,
+  toStateAndMessage,
+  UpstreamHttpError,
+} from './api/errors.ts'
 import { buildTracingHeaders } from './api/headers.ts'
 import {
-  assertResponseOk,
   isEventStream,
   readAllText,
-  sendRequest,
+  sendRequestWithBusyRetry,
 } from './api/http.ts'
 import {
   aggregateSseToCompletion,
@@ -236,6 +240,19 @@ export class LoomySupplier {
   }
 
   /**
+   * 发一次上游请求（429「服务繁忙」由 http 层就地退避重试，见
+   * `sendRequestWithBusyRetry`）。
+   */
+  private async sendWithBusyRetry(url: string, headers: Record<string, string>, body: string): Promise<Response> {
+    return await sendRequestWithBusyRetry(
+      { url, method: 'POST', headers, body, headerTimeoutMs: this.cfg.timeoutMs },
+      (attempt, delay, detail) => {
+        this.log(`loomy: 上游 429 繁忙${detail ? `（${detail}）` : ''}，${delay}ms 后重试（第 ${attempt} 次）`)
+      },
+    )
+  }
+
+  /**
    * 触发式健康探测：`/models` 是最轻的可鉴权端点，既刷新模型目录又顺带验证
    * 会话串是否还有效（401/403 = session_dead）。TTL 内不重复发。
    */
@@ -386,18 +403,11 @@ export class LoomySupplier {
 
     let response: Response
     try {
-      response = await sendRequest({
-        url,
-        method: 'POST',
-        headers,
-        body,
-        headerTimeoutMs: this.cfg.timeoutMs,
-      })
-      await assertResponseOk(response)
+      response = await this.sendWithBusyRetry(url, headers, body)
     } catch (err) {
-      const { state, message } = toStateAndMessage(err)
+      const { state, message, resetAt } = toStateAndMessage(err)
       this.setHealth(resolved.uid, state, message)
-      return { ok: false, state, message }
+      return { ok: false, state, message, ...(resetAt === undefined ? {} : { resetAt }) }
     }
 
     // 会话有效：清掉之前的失败记录（新登录态/新 Key 不该被旧错误继续判死）

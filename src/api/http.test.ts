@@ -11,8 +11,69 @@
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { assertResponseOk } from './http.ts'
+import { assertResponseOk, sendRequestWithBusyRetry } from './http.ts'
 import { UpstreamHttpError } from './errors.ts'
+
+/** 上游真实的「繁忙」429 报文（2026-12-03 实测）。 */
+const BUSY_429 = JSON.stringify({
+  error: {
+    message: '模型服务当前繁忙，请稍候',
+    type: 'rate_limit_error',
+    param: null,
+    code: 429,
+    metadata: { provider_name: 'iflytek-spark-loomy-2' },
+  },
+})
+
+/** 用桩 fetch 跑一次 sendRequestWithBusyRetry，返回调用次数与结果。 */
+async function runWithStubFetch(
+  responder: (call: number) => Response,
+): Promise<{ calls: number; result: Response | unknown; retries: number[] }> {
+  const original = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = (async () => {
+    calls += 1
+    return responder(calls)
+  }) as typeof fetch
+  const retries: number[] = []
+  try {
+    const result = await sendRequestWithBusyRetry(
+      { url: 'https://example.invalid/v1/chat/completions', method: 'POST', headers: {}, body: '{}' },
+      (_attempt, delay) => retries.push(delay),
+      [1, 1],
+    )
+    return { calls, result, retries }
+  } catch (err) {
+    return { calls, result: err, retries }
+  } finally {
+    globalThis.fetch = original
+  }
+}
+
+test('429 繁忙时退避重试，最终成功', async () => {
+  const { calls, result, retries } = await runWithStubFetch((n) =>
+    n <= 2 ? new Response(BUSY_429, { status: 429 }) : new Response('{"ok":true}', { status: 200 }),
+  )
+  assert.equal(calls, 3, '两次 429 + 一次成功 = 3 次调用')
+  assert.deepEqual(retries, [1, 1], '每次 429 都按给定延迟重试')
+  assert.ok(result instanceof Response)
+  assert.equal((result as Response).status, 200)
+})
+
+test('429 繁忙且重试用尽时抛 UpstreamHttpError', async () => {
+  const { calls, result } = await runWithStubFetch(() => new Response(BUSY_429, { status: 429 }))
+  assert.equal(calls, 3, '首次 + 2 次重试后放弃')
+  assert.ok(result instanceof UpstreamHttpError)
+  assert.equal((result as UpstreamHttpError).status, 429)
+})
+
+test('非「繁忙」形态的 4xx 不重试，直接抛出', async () => {
+  const { calls, result, retries } = await runWithStubFetch(() => new Response('{"error":"积分不足"}', { status: 402 }))
+  assert.equal(calls, 1, '配额类错误立刻上报，不白等')
+  assert.deepEqual(retries, [])
+  assert.ok(result instanceof UpstreamHttpError)
+  assert.equal((result as UpstreamHttpError).status, 402)
+})
 
 /** 造一个「非 2xx 且 body 读取会失败」的 Response（复现上游连接中断的形态）。 */
 function failingBodyResponse(status: number): Response {

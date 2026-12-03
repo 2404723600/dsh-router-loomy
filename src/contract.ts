@@ -66,11 +66,17 @@ export interface ModelInfo {
   context_length?: number
 }
 
-/** chatOnce 结果：成功流式 / 成功非流式 / 失败三态。 */
+/**
+ * chatOnce 结果：成功流式 / 成功非流式 / 失败三态。
+ *
+ * 失败态可选带 `resetAt`（epoch ms）= 上游声明的重置时刻。核心 `noteFailure`
+ * 对 `rate_limit` 优先采用它（其次才是指数退避）—— 插件报不出这个时刻时，
+ * 一次 429 就会被退避到几分钟，单账号供应商直接全灭。
+ */
 export type ChatOnceResult =
   | { ok: true; stream: ReadableStream<Uint8Array> }
   | { ok: true; status: number; body: string }
-  | { ok: false; state: AccountState; message: string }
+  | { ok: false; state: AccountState; message: string; resetAt?: number }
 
 /**
  * 通用供应商配置存储（core SupplierConfigStore 的最小结构面）。
