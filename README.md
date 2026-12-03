@@ -9,7 +9,8 @@
 
 - 上游通道对 OpenAI **Chat Completions 完全兼容**（单一端点 `POST {baseUrl}/chat/completions`，SSE 流式）；
 - 鉴权为 `Authorization: Bearer <session>`，session **自动取自本机 Loomy 客户端**登录后落盘的
-  `userData/auth-session.json`，无需手动粘贴；
+  `userData/auth-session.json`，无需手动粘贴（**客户端只在登录时需要，平时不用开**，
+  见 [注意事项](#平时不需要开着-loomy-客户端)）；
 - 插件只暴露差异化逻辑（`status` / `listModels` / `chatOnce` / `dispose` /
   `generateLoginUrl` / `pollLogin` / `completeLogin` / `removeLink`），
   选号、冷却、换号、别名、模型启用状态、积分缓存等通用能力全部由 dsh-router 核心统一管理。
@@ -106,6 +107,87 @@ Loomy 的凭证**不在网页里**，而在本机客户端登录后落盘的
 ```powershell
 $env:LOOMY_CLIENT_EXE = "D:\loomy\Loomy.exe"
 ```
+
+## 注意事项
+
+### 平时不需要开着 Loomy 客户端
+
+**只在登录那一次需要**。登录完成后关掉客户端、甚至重启电脑不再启动它，插件照样工作 ——
+请求路径只读 `auth-session.json` 里的 `session` 字段发 `Authorization: Bearer`，
+全程不碰客户端进程。
+
+客户端在代码里只有三处调用，都是可选 UI 功能、都不在请求路径上：
+
+| 位置 | 用途 |
+| --- | --- |
+| `refreshRunning()` / `runningNow()` | 状态页显示「客户端运行中 / 未运行」 |
+| `launch()` | 状态页「打开客户端」按钮 |
+| `locateExe()` | 探测可执行文件路径（只在 `LOOMY_CLIENT_EXE` 与候选目录里找） |
+
+实测：客户端进程数为 0 的情况下打上游 `/models` 与对话均 200，14 并发全通。
+
+### 没有「浏览器登录」这条路
+
+网上常见的「复制回调链接 / 扫码授权」在这里不适用，**纯浏览器登录做不了**，原因不在插件，
+在上游：
+
+- 登录接口确实存在（客户端 `electron/xfyun/account-service.js` 里可见）：
+  `POST /login/phone/sendMsgCode`、`POST /login/phone/checkCode`（返回 `session` + `userid`）、
+  `POST /login/account/byPwd`、`POST /login/account/getPuKey`，以及微信 `thirdAccount/bind/*`；
+- 但**所有请求强制签名**：`generateRequestHeaders()` 做 HMAC-SHA1 + Content-MD5 + X-CheckSum
+  （见客户端 `electron/xfyun/sign.js`）。不签名直接调，实测返回
+  `401 {"message":"Unauthorized"}`；
+- 签名用的 AK/SK 在客户端 `resources/.env.prod` 里，是 `LOOMYENC1:` 前缀的**密文**，
+  只有客户端进程自己能解。
+
+所以「把 AK/SK 内置进 npm 包、由插件替你登录」在技术上能做、在工程上不能做：那等于分发第三方
+私有凭据，客户端一换密钥就全废，而且不该由插件承担这个风险。**因此不提供浏览器登录方案。**
+
+可行的是下面三条，按推荐顺序：
+
+1. **客户端登录一次，之后长期不用开**（默认路径，见上一节）；
+2. **手动粘贴会话串**：从任何一台已登录机器拿 `session` 填进状态页（下一小节）；
+3. **直接拷 `auth-session.json`**：整个文件只有 137 字节，拷到本机同一路径即可。
+
+### 手动填会话串：只填 `session` 值，不要整段 JSON
+
+客户端状态页的「手动填入会话串」输入框**只接受裸 `session` 值**。把整段
+`auth-session.json` 内容粘进去会被判为无效串 —— 这一点目前没有做兼容。
+
+登录态文件位置：
+
+```
+C:\Users\Public\Loomy\<安装ID>\userData\auth-session.json
+```
+
+内容形如（字段就这四个）：
+
+```json
+{
+  "session": "……",
+  "userid": "……",
+  "phone": "132****3519",
+  "updatedAt": "2026-10-16T……"
+}
+```
+
+把 `session` 字段的值（**不含引号**）粘进输入框即可，插件会把它登记成一个独立的
+`key-N` 账号，与「本机客户端」账号并存，互不影响。
+
+### 会话不会按固定时长过期
+
+上游没有给出过期时间。实测 2026-10-16 落盘的会话，**48 天后**打 `/models` 与对话仍是 200，
+期间客户端一次没开。
+
+真正的失效判据是**上游返回 401/403**：此时插件上报 `session_dead`，核心冷却该账号 30 分钟。
+处理办法是重开客户端重新登录 —— 登录态文件按 mtime + 5 秒 TTL 热重载，
+**重新登录后无需重启 dsh**，下一次请求就会用上新会话。
+
+### 单账号并发上限约 5
+
+这是上游限制，不是插件限制。超过立刻 429「模型服务当前繁忙」，
+详见 [上游 429「繁忙」](#上游-429繁忙就地重试别交给核心退避)。
+如果组合里两条腿都指向同一个账号，拥塞时没有回退空间 —— 加账号或换供应商才是根本解。
 
 ## 装配到 dsh profile
 
