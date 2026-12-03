@@ -126,29 +126,6 @@ $env:LOOMY_CLIENT_EXE = "D:\loomy\Loomy.exe"
 
 实测：客户端进程数为 0 的情况下打上游 `/models` 与对话均 200，14 并发全通。
 
-### 没有「浏览器登录」这条路
-
-网上常见的「复制回调链接 / 扫码授权」在这里不适用，**纯浏览器登录做不了**，原因不在插件，
-在上游：
-
-- 登录接口确实存在（客户端 `electron/xfyun/account-service.js` 里可见）：
-  `POST /login/phone/sendMsgCode`、`POST /login/phone/checkCode`（返回 `session` + `userid`）、
-  `POST /login/account/byPwd`、`POST /login/account/getPuKey`，以及微信 `thirdAccount/bind/*`；
-- 但**所有请求强制签名**：`generateRequestHeaders()` 做 HMAC-SHA1 + Content-MD5 + X-CheckSum
-  （见客户端 `electron/xfyun/sign.js`）。不签名直接调，实测返回
-  `401 {"message":"Unauthorized"}`；
-- 签名用的 AK/SK 在客户端 `resources/.env.prod` 里，是 `LOOMYENC1:` 前缀的**密文**，
-  只有客户端进程自己能解。
-
-所以「把 AK/SK 内置进 npm 包、由插件替你登录」在技术上能做、在工程上不能做：那等于分发第三方
-私有凭据，客户端一换密钥就全废，而且不该由插件承担这个风险。**因此不提供浏览器登录方案。**
-
-可行的是下面三条，按推荐顺序：
-
-1. **客户端登录一次，之后长期不用开**（默认路径，见上一节）；
-2. **手动粘贴会话串**：从任何一台已登录机器拿 `session` 填进状态页（下一小节）；
-3. **直接拷 `auth-session.json`**：整个文件只有 137 字节，拷到本机同一路径即可。
-
 ### 手动填会话串：只填 `session` 值，不要整段 JSON
 
 客户端状态页的「手动填入会话串」输入框**只接受裸 `session` 值**。把整段
@@ -173,6 +150,8 @@ C:\Users\Public\Loomy\<安装ID>\userData\auth-session.json
 
 把 `session` 字段的值（**不含引号**）粘进输入框即可，插件会把它登记成一个独立的
 `key-N` 账号，与「本机客户端」账号并存，互不影响。
+
+另一台已登录机器上，直接把这个文件拷到本机同一路径也行 —— 整个文件只有 137 字节。
 
 ### 会话不会按固定时长过期
 
